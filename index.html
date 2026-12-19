@@ -253,8 +253,26 @@ input[type="range"]::-moz-range-thumb:active {
     box-shadow:inset 0 0 0 1px var(--orange);
   }
 
-  .course-input-row{display:flex; gap:8px;}
+  .course-input-row{display:flex; gap:8px; align-items:flex-start;}
   .course-input-row input{flex:1;}
+  .course-combo{position:relative; flex:1; min-width:0;}
+  .course-combo input{flex:none; width:100%;}
+  .suggestion-list{
+    position:absolute; top:calc(100% + 4px); left:0; right:0; z-index:20;
+    background:#fff; border:1.5px solid var(--tan); border-radius:8px;
+    box-shadow:0 8px 24px rgba(23,21,18,.14);
+    max-height:310px; overflow-y:auto;
+  }
+  .suggestion-item{
+    display:flex; flex-direction:column; gap:1px; padding:9px 12px;
+    cursor:pointer; border-bottom:1px solid var(--tan-faint);
+  }
+  .suggestion-item:last-child{border-bottom:none;}
+  .suggestion-item:hover,.suggestion-item.active{background:#FCEFE9;}
+  .suggestion-code{font-size:13.5px; font-weight:700; color:var(--black);}
+  .suggestion-title{font-size:12.5px; color:#6b665c; line-height:1.35;}
+  .suggestion-status{padding:10px 12px; font-size:13px; color:#6b665c;}
+  .suggestion-status.err{color:var(--error);}
   .btn{
     font-weight:600;
     font-size:14.5px;
@@ -633,9 +651,12 @@ input[type="range"]::-moz-range-thumb:active {
       <div class="step-num">4</div>
       <div class="step-body">
         <h3>Classes to consider</h3>
-        <p class="hint">Add every class the student is willing to take this term — the more you add, the more combinations we can check. Format: subject + number, like <strong>MTH 251Z</strong>.</p>
+        <p class="hint">Add every class the student is willing to take this term — the more you add, the more combinations we can check. Start typing a subject code (like <strong>MTH</strong>) to see courses offered in the selected term with exact codes and titles. Format: subject + number, like <strong>MTH 251Z</strong>.</p>
         <div class="course-input-row">
-          <input type="text" id="courseInput" placeholder="e.g. ENGR 103" autocomplete="off">
+          <div class="course-combo" id="courseCombo">
+            <input type="text" id="courseInput" placeholder="e.g. ENGR 103" autocomplete="off" role="combobox" aria-label="Course code" aria-autocomplete="list" aria-expanded="false" aria-controls="courseSuggestions" aria-haspopup="listbox">
+            <div class="suggestion-list" id="courseSuggestions" role="listbox" aria-label="Course suggestions" hidden></div>
+          </div>
           <button class="btn" id="addCourseBtn" type="button">Add</button>
         </div>
         <div class="chip-list" id="chipList"></div>
@@ -1084,6 +1105,12 @@ const COMMON_COREQS = {
   "PH 213": "PH 223 (Physics Lab)",
 };
 
+// Official OSU subject codes, read from the Schedule of Classes subject
+// filter. Used to resolve a typed subject prefix to a real subject before
+// querying the live API for the selected term.
+const OSU_SUBJECTS = ["AAE", "ACTG", "AEC", "AED", "AG", "AGCM", "AGRI", "AHE", "AI", "AJ", "ALS", "AMS", "AMT", "ANS", "ANTH", "ARE", "ART", "AS", "ASL", "ASN", "AT", "ATS", "BA", "BANA", "BB", "BDS", "BEE", "BHS", "BI", "BIOE", "BIS", "BOT", "BRR", "CBEE", "CCE", "CE", "CEM", "CH", "CHE", "CHN", "CLIM", "COMM", "CORE", "COUN", "CROP", "CS", "CSS", "CSSA", "DAST", "DS", "DSGN", "DSI", "EAH", "ECE", "ECON", "ED", "EMGT", "ENG", "ENGR", "ENSC", "ENT", "ENVE", "ES", "ESC", "ESE", "FCSJ", "FE", "FES", "FILM", "FIN", "FOR", "FR", "FST", "FW", "GD", "GEO", "GEOG", "GER", "GPH", "GRAD", "H", "HC", "HDFS", "HEST", "HHS", "HM", "HORT", "HST", "HSTS", "IB", "IE", "IEPA", "IEPG", "IEPH", "INTL", "IST", "IT", "JPN", "KIN", "KOR", "LA", "LEAD", "LING", "LS", "MAST", "MATS", "MB", "MCB", "ME", "MFGE", "MGMT", "MIME", "MNR", "MPT", "MRKT", "MRM", "MS", "MTH", "MTP", "MUED", "MUP", "MUS", "NMC", "NR", "NS", "NSE", "NUTR", "OC", "OEAS", "OP", "PAC", "PAX", "PBG", "PH", "PHAR", "PHL", "PPOL", "PS", "PSY", "PT", "QS", "REL", "RNG", "ROB", "RS", "SB", "SCI", "SCLM", "SE", "SED", "SNR", "SOC", "SOIL", "SPAN", "SSCI", "ST", "SUS", "SW", "TA", "TOX", "TRAL", "UEXP", "VE", "VMB", "VMC", "WGSS", "WLC", "WR", "WRE", "WRP", "WRS", "WSE", "Z"];
+const SUGGESTION_LIMIT = 10;
+
 const state = {
   courses: [],
   busy: false,
@@ -1097,6 +1124,8 @@ const seasonSelect = el("seasonSelect");
 const yearInput = el("yearInput");
 const termPreview = el("termPreview");
 const courseInput = el("courseInput");
+const courseCombo = el("courseCombo");
+const courseSuggestions = el("courseSuggestions");
 const addCourseBtn = el("addCourseBtn");
 const chipList = el("chipList");
 const coreqTips = el("coreqTips");
@@ -1169,8 +1198,13 @@ function setCurrentTerm() {
   yearInput.value = currentYear;
 }
 
-seasonSelect.addEventListener("change", updateTermPreview);
-yearInput.addEventListener("change", updateTermPreview);
+function handleTermChange() {
+  updateTermPreview();
+  resetCourseSuggestionsForTermChange();
+}
+
+seasonSelect.addEventListener("change", handleTermChange);
+yearInput.addEventListener("change", handleTermChange);
 
 // Run on load
 populateYearDropdown();
@@ -1206,6 +1240,9 @@ function renderChips() {
 }
 
 function addCourseFromInput() {
+  clearTimeout(suggestionState.debounceTimer);
+  suggestionState.seq++;
+  closeCourseSuggestions();
   const raw = courseInput.value;
   if (!raw || !raw.trim()) return;
   const code = normalizeCourseCode(raw);
@@ -1237,9 +1274,278 @@ function showCoreqTip(message, isWarning) {
   coreqTips.appendChild(tip);
 }
 
+/* ---- Course autocomplete (live OSU subject lookup) ---- */
+
+const suggestionState = {
+  items: [],
+  activeIndex: -1,
+  seq: 0,
+  debounceTimer: null,
+  cache: new Map(),
+};
+
+function getSelectedTermInfo() {
+  const season = seasonSelect.value;
+  const year = parseInt(yearInput.value, 10);
+  return {
+    termCode: computeTermCode(season, year),
+    label: `${SEASON_LABELS[season] || season} ${year}`,
+  };
+}
+
+function normalizeCourseQuery(raw) {
+  let query = String(raw || "").trim().toUpperCase().replace(/\s+/g, " ");
+  query = query.replace(/^([A-Z]{1,5})(\d)/, "$1 $2");
+  return query;
+}
+
+function parseSuggestionQuery(raw) {
+  const query = normalizeCourseQuery(raw);
+  if (!query) return null;
+  const m = /^([A-Z]{1,5})(?: (.+))?$/.exec(query);
+  if (!m) return null;
+  const subject = m[1];
+  if (!OSU_SUBJECTS.includes(subject)) return null;
+  return { subject, query };
+}
+
+function cleanCourseTitle(rawTitle) {
+  return String(rawTitle || "")
+    .replace(/^[^A-Za-z0-9]+/, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+// OSU prefixes some titles with footnote markers (+ * ^). Variable-topic
+// courses may append a section-specific topic after ":". Use the common
+// course title (text before ":") when sections disagree; if that cannot be
+// determined safely, skip the entry rather than show a mismatched title.
+function canonicalCourseTitle(titleSet) {
+  const titles = [...new Set([...titleSet].map(cleanCourseTitle).filter(Boolean))];
+  if (titles.length === 0) return "";
+  if (titles.length === 1) return titles[0];
+  const bases = [...new Set(titles.map((t) => t.split(":")[0].trim()).filter(Boolean))];
+  if (bases.length === 1) return bases[0];
+  const shortest = titles.slice().sort((a, b) => a.length - b.length)[0];
+  if (titles.every((t) => t === shortest || t.startsWith(shortest + ":"))) return shortest;
+  return "";
+}
+
+function buildSuggestionCourses(rawResults, subject) {
+  const groups = new Map();
+  for (const row of rawResults || []) {
+    if (!row || typeof row !== "object") continue;
+    const code = String(row.code || "").trim().toUpperCase();
+    const title = cleanCourseTitle(row.title);
+    if (!code || !title) continue;
+    if (!code.startsWith(subject + " ")) continue;
+    if (!/^[A-Z]{1,5} [A-Z0-9]{2,6}$/.test(code)) continue;
+    let group = groups.get(code);
+    if (!group) {
+      group = { code, titles: new Set() };
+      groups.set(code, group);
+    }
+    group.titles.add(title);
+  }
+  const courses = [];
+  for (const group of groups.values()) {
+    const title = canonicalCourseTitle(group.titles);
+    if (!title) continue;
+    courses.push({ code: group.code, title });
+  }
+  courses.sort((a, b) => a.code.localeCompare(b.code, "en", { numeric: true }));
+  return courses;
+}
+
+async function fetchSubjectCourses(subject, termCode) {
+  const key = `${termCode}|${subject}`;
+  if (suggestionState.cache.has(key)) return suggestionState.cache.get(key);
+  const promise = (async () => {
+    const data = await postJSONWithTimeout(API_SEARCH_URL, {
+      other: { srcdb: termCode },
+      criteria: [{ field: "subject", value: subject }],
+    }, 7000);
+    if (data && data.fatal) {
+      const err = new Error(String(data.fatal));
+      err.termUnavailable = true;
+      throw err;
+    }
+    if (data && !Array.isArray(data) && data.srcdb && String(data.srcdb) !== String(termCode)) {
+      throw new Error("OSU returned a different term.");
+    }
+    const results = Array.isArray(data) ? data : (data && Array.isArray(data.results) ? data.results : null);
+    if (!results) throw new Error("Unexpected response from OSU class search.");
+    if (results.some((row) => row && row.srcdb && String(row.srcdb) !== String(termCode))) {
+      throw new Error("OSU returned a different term.");
+    }
+    return buildSuggestionCourses(results, subject);
+  })();
+  suggestionState.cache.set(key, promise);
+  promise.catch(() => {
+    if (suggestionState.cache.get(key) === promise) suggestionState.cache.delete(key);
+  });
+  return promise;
+}
+
+function closeCourseSuggestions() {
+  suggestionState.items = [];
+  suggestionState.activeIndex = -1;
+  courseSuggestions.hidden = true;
+  courseSuggestions.innerHTML = "";
+  courseInput.setAttribute("aria-expanded", "false");
+  courseInput.removeAttribute("aria-activedescendant");
+}
+
+function setSuggestionMessage(message, isError = false) {
+  suggestionState.items = [];
+  suggestionState.activeIndex = -1;
+  courseSuggestions.innerHTML = "";
+  const status = document.createElement("div");
+  status.className = "suggestion-status" + (isError ? " err" : "");
+  status.textContent = message;
+  courseSuggestions.appendChild(status);
+  courseSuggestions.hidden = false;
+  courseInput.setAttribute("aria-expanded", "true");
+  courseInput.removeAttribute("aria-activedescendant");
+}
+
+function setActiveSuggestion(index) {
+  if (index < 0 || index >= suggestionState.items.length) return;
+  suggestionState.activeIndex = index;
+  const options = courseSuggestions.querySelectorAll(".suggestion-item");
+  options.forEach((node, i) => {
+    const active = i === index;
+    node.classList.toggle("active", active);
+    node.setAttribute("aria-selected", active ? "true" : "false");
+  });
+  const activeEl = options[index];
+  if (activeEl) {
+    courseInput.setAttribute("aria-activedescendant", activeEl.id);
+    activeEl.scrollIntoView({ block: "nearest" });
+  }
+}
+
+function renderCourseSuggestionItems(courses) {
+  suggestionState.items = courses;
+  suggestionState.activeIndex = -1;
+  courseSuggestions.innerHTML = "";
+  courses.forEach((course, index) => {
+    const item = document.createElement("div");
+    item.className = "suggestion-item";
+    item.id = `course-suggestion-${index}`;
+    item.setAttribute("role", "option");
+    item.setAttribute("aria-selected", "false");
+    const codeEl = document.createElement("span");
+    codeEl.className = "suggestion-code";
+    codeEl.textContent = course.code;
+    const titleEl = document.createElement("span");
+    titleEl.className = "suggestion-title";
+    titleEl.textContent = course.title;
+    item.appendChild(codeEl);
+    item.appendChild(titleEl);
+    item.addEventListener("mousedown", (e) => e.preventDefault());
+    item.addEventListener("mouseenter", () => setActiveSuggestion(index));
+    item.addEventListener("click", () => selectCourseSuggestion(index));
+    courseSuggestions.appendChild(item);
+  });
+  courseSuggestions.hidden = false;
+  courseInput.setAttribute("aria-expanded", "true");
+  courseInput.removeAttribute("aria-activedescendant");
+}
+
+function selectCourseSuggestion(index) {
+  const course = suggestionState.items[index];
+  if (!course) return;
+  clearTimeout(suggestionState.debounceTimer);
+  suggestionState.seq++;
+  closeCourseSuggestions();
+  courseInput.value = course.code;
+  addCourseFromInput();
+}
+
+async function updateCourseSuggestions() {
+  const parsed = parseSuggestionQuery(courseInput.value);
+  const seq = ++suggestionState.seq;
+  if (!parsed) {
+    closeCourseSuggestions();
+    return;
+  }
+  const term = getSelectedTermInfo();
+  const key = `${term.termCode}|${parsed.subject}`;
+  if (!suggestionState.cache.has(key)) {
+    setSuggestionMessage(`Searching ${parsed.subject} courses for ${term.label}…`);
+  }
+  try {
+    const courses = await fetchSubjectCourses(parsed.subject, term.termCode);
+    if (seq !== suggestionState.seq) return;
+    const matches = courses.filter((course) => course.code.startsWith(parsed.query));
+    if (matches.length === 0) {
+      setSuggestionMessage(`No courses in ${term.label} match “${parsed.query}”.`);
+      return;
+    }
+    renderCourseSuggestionItems(matches.slice(0, SUGGESTION_LIMIT));
+  } catch (err) {
+    if (seq !== suggestionState.seq) return;
+    if (err && err.termUnavailable) {
+      setSuggestionMessage(`OSU has no class data for ${term.label}.`, true);
+    } else {
+      setSuggestionMessage("Couldn't load suggestions from OSU. You can still enter the course code manually.", true);
+    }
+  }
+}
+
+function resetCourseSuggestionsForTermChange() {
+  clearTimeout(suggestionState.debounceTimer);
+  suggestionState.seq++;
+  suggestionState.cache.clear();
+  closeCourseSuggestions();
+}
+
 addCourseBtn.addEventListener("click", addCourseFromInput);
+courseInput.addEventListener("input", () => {
+  clearTimeout(suggestionState.debounceTimer);
+  if (!courseInput.value.trim()) {
+    suggestionState.seq++;
+    closeCourseSuggestions();
+    return;
+  }
+  suggestionState.debounceTimer = setTimeout(updateCourseSuggestions, 180);
+});
 courseInput.addEventListener("keydown", (e) => {
-  if (e.key === "Enter") { e.preventDefault(); addCourseFromInput(); }
+  const hasOptions = !courseSuggestions.hidden && suggestionState.items.length > 0;
+  if (e.key === "ArrowDown") {
+    if (!hasOptions) return;
+    e.preventDefault();
+    const next = suggestionState.activeIndex < suggestionState.items.length - 1
+      ? suggestionState.activeIndex + 1 : 0;
+    setActiveSuggestion(next);
+  } else if (e.key === "ArrowUp") {
+    if (!hasOptions) return;
+    e.preventDefault();
+    const prev = suggestionState.activeIndex > 0
+      ? suggestionState.activeIndex - 1 : suggestionState.items.length - 1;
+    setActiveSuggestion(prev);
+  } else if (e.key === "Enter") {
+    e.preventDefault();
+    if (hasOptions && suggestionState.activeIndex >= 0) {
+      selectCourseSuggestion(suggestionState.activeIndex);
+    } else {
+      addCourseFromInput();
+    }
+  } else if (e.key === "Escape" && !courseSuggestions.hidden) {
+    e.preventDefault();
+    clearTimeout(suggestionState.debounceTimer);
+    suggestionState.seq++;
+    closeCourseSuggestions();
+  }
+});
+courseInput.addEventListener("blur", () => {
+  setTimeout(() => {
+    if (!courseCombo.contains(document.activeElement)) closeCourseSuggestions();
+  }, 0);
+});
+document.addEventListener("pointerdown", (e) => {
+  if (!courseCombo.contains(e.target)) closeCourseSuggestions();
 });
 
 /* ---- Count stepper ---- */
@@ -1415,6 +1721,40 @@ async function postJSON(url, payload) {
     }
   }
 
+  throw new Error(failures.join(" | "));
+}
+
+async function postJSONWithTimeout(url, payload, timeoutMs = 7000) {
+  const attempt = async (target) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    try {
+      const res = await fetch(target, {
+        method: "POST",
+        headers: { "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify(payload),
+        signal: controller.signal,
+      });
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return await res.json();
+    } finally {
+      clearTimeout(timer);
+    }
+  };
+
+  const failures = [];
+  try {
+    return await attempt(url);
+  } catch (err) {
+    failures.push(`direct: ${err && err.message ? err.message : err}`);
+  }
+  for (const proxy of CORS_PROXIES) {
+    try {
+      return await attempt(proxy.build(url));
+    } catch (err) {
+      failures.push(`${proxy.name}: ${err && err.message ? err.message : err}`);
+    }
+  }
   throw new Error(failures.join(" | "));
 }
 
