@@ -1111,6 +1111,16 @@ const COMMON_COREQS = {
 const OSU_SUBJECTS = ["AAE", "ACTG", "AEC", "AED", "AG", "AGCM", "AGRI", "AHE", "AI", "AJ", "ALS", "AMS", "AMT", "ANS", "ANTH", "ARE", "ART", "AS", "ASL", "ASN", "AT", "ATS", "BA", "BANA", "BB", "BDS", "BEE", "BHS", "BI", "BIOE", "BIS", "BOT", "BRR", "CBEE", "CCE", "CE", "CEM", "CH", "CHE", "CHN", "CLIM", "COMM", "CORE", "COUN", "CROP", "CS", "CSS", "CSSA", "DAST", "DS", "DSGN", "DSI", "EAH", "ECE", "ECON", "ED", "EMGT", "ENG", "ENGR", "ENSC", "ENT", "ENVE", "ES", "ESC", "ESE", "FCSJ", "FE", "FES", "FILM", "FIN", "FOR", "FR", "FST", "FW", "GD", "GEO", "GEOG", "GER", "GPH", "GRAD", "H", "HC", "HDFS", "HEST", "HHS", "HM", "HORT", "HST", "HSTS", "IB", "IE", "IEPA", "IEPG", "IEPH", "INTL", "IST", "IT", "JPN", "KIN", "KOR", "LA", "LEAD", "LING", "LS", "MAST", "MATS", "MB", "MCB", "ME", "MFGE", "MGMT", "MIME", "MNR", "MPT", "MRKT", "MRM", "MS", "MTH", "MTP", "MUED", "MUP", "MUS", "NMC", "NR", "NS", "NSE", "NUTR", "OC", "OEAS", "OP", "PAC", "PAX", "PBG", "PH", "PHAR", "PHL", "PPOL", "PS", "PSY", "PT", "QS", "REL", "RNG", "ROB", "RS", "SB", "SCI", "SCLM", "SE", "SED", "SNR", "SOC", "SOIL", "SPAN", "SSCI", "ST", "SUS", "SW", "TA", "TOX", "TRAL", "UEXP", "VE", "VMB", "VMC", "WGSS", "WLC", "WR", "WRE", "WRP", "WRS", "WSE", "Z"];
 const SUGGESTION_LIMIT = 10;
 
+// Local OSU course catalogs, one compact file per term code. When a term is
+// present here, autocomplete is built from memory with no network round-trip;
+// other terms fall back to the live Schedule of Classes API.
+const TERM_DATA_FILES = {
+  "202700": "data_2027_term/courses_summer_2027.json",
+  "202701": "data_2027_term/courses_fall_2027.json",
+  "202702": "data_2027_term/courses_winter_2027.json",
+  "202703": "data_2027_term/courses_spring_2027.json",
+};
+
 const state = {
   courses: [],
   busy: false,
@@ -1274,14 +1284,16 @@ function showCoreqTip(message, isWarning) {
   coreqTips.appendChild(tip);
 }
 
-/* ---- Course autocomplete (live OSU subject lookup) ---- */
+/* ---- Course autocomplete (local term catalogs + live OSU fallback) ---- */
 
 const suggestionState = {
   items: [],
   activeIndex: -1,
   seq: 0,
   debounceTimer: null,
-  cache: new Map(),
+  cache: new Map(),             // live API lookups, keyed by termCode|subject
+  termIndexPromises: new Map(), // termCode -> in-flight local catalog load
+  termIndexes: new Map(),       // termCode -> Map<subject, course[]>
 };
 
 function getSelectedTermInfo() {
@@ -1291,6 +1303,98 @@ function getSelectedTermInfo() {
     termCode: computeTermCode(season, year),
     label: `${SEASON_LABELS[season] || season} ${year}`,
   };
+}
+
+function buildTermSubjectIndex(entries) {
+  const grouped = new Map();
+  for (const row of entries || []) {
+    if (!row || typeof row !== "object") continue;
+    const code = String(row.code || "").trim().toUpperCase();
+    const title = cleanCourseTitle(row.title);
+    if (!code || !title) continue;
+    if (!/^[A-Z]{1,5} [A-Z0-9]{2,6}$/.test(code)) continue;
+    const subject = code.slice(0, code.indexOf(" "));
+    let groups = grouped.get(subject);
+    if (!groups) {
+      groups = new Map();
+      grouped.set(subject, groups);
+    }
+    let titles = groups.get(code);
+    if (!titles) {
+      titles = new Set();
+      groups.set(code, titles);
+    }
+    titles.add(title);
+  }
+  const index = new Map();
+  for (const [subject, groups] of grouped) {
+    const courses = [];
+    for (const [code, titles] of groups) {
+      const title = canonicalCourseTitle(titles);
+      if (title) courses.push({ code, title });
+    }
+    courses.sort((a, b) => a.code.localeCompare(b.code, "en", { numeric: true }));
+    index.set(subject, courses);
+  }
+  return index;
+}
+
+function loadTermCourseIndex(termCode) {
+  if (suggestionState.termIndexes.has(termCode)) {
+    return Promise.resolve(suggestionState.termIndexes.get(termCode));
+  }
+  if (suggestionState.termIndexPromises.has(termCode)) {
+    return suggestionState.termIndexPromises.get(termCode);
+  }
+  const file = TERM_DATA_FILES[termCode];
+  if (!file) return Promise.resolve(null);
+  let promise;
+  promise = fetch(file)
+    .then((res) => {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      return res.json();
+    })
+    .then((entries) => {
+      const index = buildTermSubjectIndex(entries);
+      suggestionState.termIndexes.set(termCode, index);
+      if (suggestionState.termIndexPromises.get(termCode) === promise) {
+        suggestionState.termIndexPromises.delete(termCode);
+      }
+      return index;
+    })
+    .catch((err) => {
+      if (suggestionState.termIndexPromises.get(termCode) === promise) {
+        suggestionState.termIndexPromises.delete(termCode);
+      }
+      throw err;
+    });
+  suggestionState.termIndexPromises.set(termCode, promise);
+  return promise;
+}
+
+function preloadTermCourseIndex(termCode) {
+  if (!TERM_DATA_FILES[termCode]) return;
+  if (suggestionState.termIndexes.has(termCode)) return;
+  if (suggestionState.termIndexPromises.has(termCode)) return;
+  loadTermCourseIndex(termCode).catch(() => {});
+}
+
+function preloadCourseDataForCurrentTerm() {
+  const termCode = getSelectedTermInfo().termCode;
+  const warmRemaining = () => {
+    const schedule = window.requestIdleCallback || ((fn) => setTimeout(fn, 600));
+    schedule(() => {
+      for (const code of Object.keys(TERM_DATA_FILES)) {
+        if (code !== termCode) preloadTermCourseIndex(code);
+      }
+    }, { timeout: 1800 });
+  };
+  if (!TERM_DATA_FILES[termCode]) {
+    warmRemaining();
+    return;
+  }
+  preloadTermCourseIndex(termCode);
+  loadTermCourseIndex(termCode).then(warmRemaining, warmRemaining);
 }
 
 function normalizeCourseQuery(raw) {
@@ -1463,6 +1567,16 @@ function selectCourseSuggestion(index) {
   addCourseFromInput();
 }
 
+function renderSuggestionMatches(courses, parsed, term, seq) {
+  if (seq !== suggestionState.seq) return;
+  const matches = courses.filter((course) => course.code.startsWith(parsed.query));
+  if (matches.length === 0) {
+    setSuggestionMessage(`No courses in ${term.label} match “${parsed.query}”.`);
+    return;
+  }
+  renderCourseSuggestionItems(matches.slice(0, SUGGESTION_LIMIT));
+}
+
 async function updateCourseSuggestions() {
   const parsed = parseSuggestionQuery(courseInput.value);
   const seq = ++suggestionState.seq;
@@ -1471,6 +1585,34 @@ async function updateCourseSuggestions() {
     return;
   }
   const term = getSelectedTermInfo();
+
+  if (TERM_DATA_FILES[term.termCode]) {
+    const readyIndex = suggestionState.termIndexes.get(term.termCode);
+    if (readyIndex) {
+      // Common path: synchronous render from the preloaded catalog.
+      renderSuggestionMatches(readyIndex.get(parsed.subject) || [], parsed, term, seq);
+      return;
+    }
+    const loadingMessageTimer = setTimeout(() => {
+      if (seq === suggestionState.seq && !suggestionState.termIndexes.has(term.termCode)) {
+        setSuggestionMessage(`Loading ${term.label} courses…`);
+      }
+    }, 100);
+    let localIndex = null;
+    try {
+      localIndex = await loadTermCourseIndex(term.termCode);
+    } catch (_) {
+      localIndex = null; // fall back to live API if the local file is unavailable
+    } finally {
+      clearTimeout(loadingMessageTimer);
+    }
+    if (seq !== suggestionState.seq) return;
+    if (localIndex) {
+      renderSuggestionMatches(localIndex.get(parsed.subject) || [], parsed, term, seq);
+      return;
+    }
+  }
+
   const key = `${term.termCode}|${parsed.subject}`;
   if (!suggestionState.cache.has(key)) {
     setSuggestionMessage(`Searching ${parsed.subject} courses for ${term.label}…`);
@@ -1478,12 +1620,7 @@ async function updateCourseSuggestions() {
   try {
     const courses = await fetchSubjectCourses(parsed.subject, term.termCode);
     if (seq !== suggestionState.seq) return;
-    const matches = courses.filter((course) => course.code.startsWith(parsed.query));
-    if (matches.length === 0) {
-      setSuggestionMessage(`No courses in ${term.label} match “${parsed.query}”.`);
-      return;
-    }
-    renderCourseSuggestionItems(matches.slice(0, SUGGESTION_LIMIT));
+    renderSuggestionMatches(courses, parsed, term, seq);
   } catch (err) {
     if (seq !== suggestionState.seq) return;
     if (err && err.termUnavailable) {
@@ -1499,17 +1636,30 @@ function resetCourseSuggestionsForTermChange() {
   suggestionState.seq++;
   suggestionState.cache.clear();
   closeCourseSuggestions();
+  preloadTermCourseIndex(getSelectedTermInfo().termCode);
 }
 
-addCourseBtn.addEventListener("click", addCourseFromInput);
-courseInput.addEventListener("input", () => {
+function scheduleCourseSuggestionUpdate() {
   clearTimeout(suggestionState.debounceTimer);
   if (!courseInput.value.trim()) {
     suggestionState.seq++;
     closeCourseSuggestions();
     return;
   }
-  suggestionState.debounceTimer = setTimeout(updateCourseSuggestions, 180);
+  const term = getSelectedTermInfo();
+  if (TERM_DATA_FILES[term.termCode]) {
+    // Local catalog: update on every keystroke (synchronous once loaded).
+    updateCourseSuggestions();
+    return;
+  }
+  suggestionState.debounceTimer = setTimeout(updateCourseSuggestions, 90);
+}
+
+addCourseBtn.addEventListener("click", addCourseFromInput);
+courseInput.addEventListener("input", scheduleCourseSuggestionUpdate);
+courseInput.addEventListener("focus", () => {
+  preloadTermCourseIndex(getSelectedTermInfo().termCode);
+  if (courseInput.value.trim()) scheduleCourseSuggestionUpdate();
 });
 courseInput.addEventListener("keydown", (e) => {
   const hasOptions = !courseSuggestions.hidden && suggestionState.items.length > 0;
@@ -1547,6 +1697,10 @@ courseInput.addEventListener("blur", () => {
 document.addEventListener("pointerdown", (e) => {
   if (!courseCombo.contains(e.target)) closeCourseSuggestions();
 });
+
+// Warm the current term catalog immediately, then the other bundled terms
+// when the browser is idle so switching terms is also instant.
+preloadCourseDataForCurrentTerm();
 
 /* ---- Count stepper ---- */
 countDown.addEventListener("click", () => {
